@@ -11,7 +11,7 @@ from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg, RslRlPpoActorCriticCfg, R
 @configclass
 class DeeproboticsLite3RoughPPORunnerCfg(RslRlOnPolicyRunnerCfg):
     num_steps_per_env = 24
-    max_iterations = 20000
+    max_iterations = 2000
     save_interval = 100
     experiment_name = "deeprobotics_lite3_rough"
     empirical_normalization = False
@@ -42,5 +42,23 @@ class DeeproboticsLite3FlatPPORunnerCfg(DeeproboticsLite3RoughPPORunnerCfg):
     def __post_init__(self):
         super().__post_init__()
 
-        self.max_iterations = 50000
+        self.max_iterations = 2000
         self.experiment_name = "deeprobotics_lite3_flat"
+
+
+@configclass
+class Lite3HandstandPPORunnerCfg(DeeproboticsLite3RoughPPORunnerCfg):
+    def __post_init__(self):
+        super().__post_init__()
+
+        self.max_iterations = 20000
+        self.experiment_name = "lite3_handstand"
+
+
+@configclass
+class Lite3CalfstandPPORunnerCfg(DeeproboticsLite3RoughPPORunnerCfg):
+    def __post_init__(self):
+        super().__post_init__()
+
+        self.max_iterations = 5000
+        self.experiment_name = "lite3_calfstand"

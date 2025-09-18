@@ -27,6 +27,7 @@ def joint_pos_rel_without_wheel(
 
 
 def phase(env: ManagerBasedRLEnv, cycle_time: float) -> torch.Tensor:
+    """计算cycle_time周期的phase: (0,1)"""
     if not hasattr(env, "episode_length_buf") or env.episode_length_buf is None:
         env.episode_length_buf = torch.zeros(env.num_envs, device=env.device, dtype=torch.long)
     phase = env.episode_length_buf[:, None] * env.step_dt / cycle_time

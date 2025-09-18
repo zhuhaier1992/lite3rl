@@ -457,7 +457,7 @@ def feet_contact_without_cmd(env: ManagerBasedRLEnv, command_name: str, sensor_c
     # print(contact, "contact")
     reward = torch.sum(contact, dim=-1).float()
     # print(reward, "reward after sum")
-    reward *= torch.linalg.norm(env.command_manager.get_command(command_name), dim=1) < 0.5
+    # reward *= torch.linalg.norm(env.command_manager.get_command(command_name), dim=1) < 0.5
     # print(env.command_manager.get_command(command_name), "env.command_manager.get_command(command_name)")
     # print(reward, "reward after multiply")
     # reward *= torch.clamp(-env.scene["robot"].data.projected_gravity_b[:, 2], 0, 0.7) / 0.7
@@ -738,10 +738,305 @@ def undesired_contacts(env: ManagerBasedRLEnv, threshold: float, sensor_cfg: Sce
 def flat_orientation_l2(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
     """Penalize non-flat base orientation using L2 squared kernel.
 
-    This is computed by penalizing the xy-components of the projected gravity vector.
+    This is computed by penalizing the xy-compon, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")ents of the projected gravity vector.
     """
     # extract the used quantities (to enable type-hinting)
     asset: RigidObject = env.scene[asset_cfg.name]
     reward = torch.sum(torch.square(asset.data.projected_gravity_b[:, :2]), dim=1)
     # reward *= torch.clamp(-env.scene["robot"].data.projected_gravity_b[:, 2], 0, 0.7) / 0.7
     return reward
+
+
+def up_orientation_l2(env: ManagerBasedRLEnv, std:float=0.5, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
+    """
+    Computes reward based on L2 deviation from target inverted orientation.
+    Target: Torso vertically inverted along -Z axis (no tilt), assuming rotation 180 degrees around Y-axis.
+    Quaternion format: [w, x, y, z]
+    """
+    asset: RigidObject = env.scene[asset_cfg.name]
+    # 目标四元数：绕Y轴旋转-90度（使机器人X轴向上）
+    # 四元数计算：cos(-45°), 0, sin(-45°), 0 → 归一化后为 [0, -√2/2, 0, √2/2]
+    target_quat = torch.tensor([0.7071, 0.0,-0.7071, 0.0], device=env.device)
+    target_quat = target_quat.unsqueeze(0).repeat(env.num_envs, 1)  # 适配多环境
+    
+    # Current base orientation in world frame (assuming 'robot' is the asset name)
+    current_quat = asset.data.root_quat_w
+    
+    deviation=math_utils.quat_error_magnitude(current_quat, target_quat)
+    
+    # Reward: higher when deviation is smaller (negative deviation)
+    # reward = -deviation  # Can scale if needed, e.g., -10 * deviation
+    reward = 100*torch.exp(-deviation/std**2)
+    
+    return reward
+
+
+def down_orientation_l2(env: ManagerBasedRLEnv, rot:float=90.0, std:float=0.5, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
+    """
+    Computes reward based on L2 deviation from target inverted orientation.
+    Target: Torso vertically inverted along -Z axis (no tilt), assuming rotation 180 degrees around Y-axis.
+    Quaternion format: [w, x, y, z]
+    """
+    asset: RigidObject = env.scene[asset_cfg.name]
+    rot_rad = torch.deg2rad(torch.tensor(rot)) / 2.0  # 计算半角
+    
+    target_quat = torch.stack([torch.cos(rot_rad), torch.zeros_like(rot_rad),
+                               torch.sin(rot_rad), torch.zeros_like(rot_rad)])
+    target_quat = target_quat.to(env.device).unsqueeze(0).repeat(env.num_envs, 1)  # 适配多环境
+    
+    current_quat = asset.data.root_quat_w
+    
+    deviation=math_utils.quat_error_magnitude(current_quat, target_quat)
+    
+    # Reward: higher when deviation is smaller (negative deviation)
+    reward = 100*torch.exp(-deviation/std**2)
+    
+    return reward
+
+
+# Reward function to reward rear foot clearance (height above ground)
+# def rear_foot_clearance(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
+#     """
+#     Computes reward based on average height of rear feet above ground.
+#     Assumes ground is at Z=0 and positive Z is up.
+#     Rear foot body names are provided via asset_cfg.body_names.
+#     """
+#     asset: RigidObject = env.scene[asset_cfg.name]
+
+#     # Foot positions in world frame (Z-coordinate)
+#     foot_heights = asset.data.body_pos_w[:, asset_cfg.body_ids, 2]
+    
+#     # Clamp to non-negative heights (in case below ground due to penetration)
+#     foot_heights = torch.clamp(foot_heights, min=0.0)
+    
+#     # Average height across rear feet
+#     avg_height = torch.mean(foot_heights, dim=-1)
+    
+#     # Reward: higher when clearance is larger
+#     reward = avg_height  # Can scale or exponentiate if needed, e.g., torch.exp(avg_height / scale)
+    
+#     return reward
+
+
+def front_foot_vertical_pressure_reward(
+    env: ManagerBasedRLEnv,
+    sensor_cfg: SceneEntityCfg,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    min_pressure: float = 5.0,    # 最小有效压力（N），低于此值视为支撑不足
+    max_pressure: float = 75.0,   # 最大理想压力（N），高于此值视为压力过大
+    max_reward: float = 8.0      # 最大奖励值
+) -> torch.Tensor:
+    """
+    奖励前足触地时垂直方向（世界坐标系Z轴）的压力，鼓励前足提供稳定且适当的支撑力。
+    
+    Args:
+        env: 强化学习环境实例
+        sensor_cfg: 接触传感器的配置（包含传感器名称等信息）
+        min_pressure: 最小有效压力阈值，低于此值认为支撑不足
+        max_pressure: 最大理想压力阈值，高于此值给予惩罚
+        max_reward: 压力处于理想范围时的最大奖励
+        
+    Returns:
+        每个环境的奖励值（正值）
+    """
+    # 获取接触传感器数据
+    contact_sensor: ContactSensor = env.scene[sensor_cfg.name]
+    asset: RigidObject = env.scene[asset_cfg.name]
+    
+    # 1. 提取前足接触点的世界坐标系力（假设前足是传感器监测的第一个N个接触体）
+    all_forces = contact_sensor.data.net_forces_w  # 所有监测点的力 [num_envs, num_contacts, 3]
+    front_foot_forces = all_forces[:, sensor_cfg.body_ids, :]  # 截取前足的力数据
+    
+    # 2. 提取垂直方向（Z轴）的压力（取绝对值，因为压力方向向下为正）
+    vertical_pressure = torch.abs(front_foot_forces[..., 2])  # [num_envs, num_front_feet]
+    
+    # 3. 计算每个前足的有效压力奖励
+    # - 低于min_pressure：奖励随压力增大线性上升（鼓励增加压力）
+    # - 在min_pressure~max_pressure之间：给予最大奖励（理想状态）
+    # - 高于max_pressure：奖励随压力增大线性下降（避免压力过大）
+    pressure_ratio = torch.clamp(
+        (vertical_pressure - min_pressure) / (max_pressure - min_pressure),
+        0.0, 1.0
+    )
+    foot_reward = max_reward * pressure_ratio  # 单个前足的奖励
+    
+    # 4. 处理未触地的情况（压力接近0时给予0奖励）
+    is_contact = (vertical_pressure > 0.1).float()  # 接触判断阈值（0.1N）
+    foot_reward = foot_reward * is_contact
+    
+    # 5. 多个前足的奖励取平均（或求和）
+    reward = foot_reward.mean(dim=1)  # [num_envs,]
+    
+    return reward
+
+
+def front_knee_angle(
+    env: ManagerBasedRLEnv,
+    asset_cfg: SceneEntityCfg,
+) -> torch.Tensor:
+    # 1. 获取机器人关节数据
+    asset: Articulation = env.scene[asset_cfg.name]
+    
+    # 2. 提取当前关节角度（假设关节类型为旋转关节，角度单位为弧度）
+    knee_rad = asset.data.joint_pos[:, asset_cfg.joint_ids]  # [num_envs,]
+
+    # 3. 计算与目标角的差值（弧度）
+    target_rad = torch.tensor(torch.pi / 2, device=env.device)
+    err = knee_rad - target_rad  # [num_envs, 2]
+
+    # 4. 高斯型奖励：越接近 90° 奖励越高
+    reward = 2*torch.exp(-0.5 * err / 1 ** 2)  # [num_envs, 2]
+
+    # 5. 两条膝盖平均
+    return reward.mean(dim=-1)  # [num_envs]
+
+
+def no_xy_movement_penalty(
+    env: ManagerBasedRLEnv,
+    asset_cfg: SceneEntityCfg,
+    penalty_weight: float = 0.5,
+) -> torch.Tensor:
+    """惩罚机器狗在 body 坐标系 XY 平面的线速度（越大越负）."""
+    # 1. 获取机器人根速度（body 坐标系）
+    asset: RigidObject = env.scene[asset_cfg.name]
+    xy_vel = asset.data.root_lin_vel_b[:, :2]  # [num_envs, 3]
+
+    xy_speed = torch.norm(xy_vel, dim=-1)  # [num_envs]
+
+    return -penalty_weight * xy_speed
+
+
+def hipy_angle(
+    env: ManagerBasedRLEnv,
+    asset_cfg: SceneEntityCfg,
+) -> torch.Tensor:
+    '''奖励前足髋关节前摆，使倒立时手部承压更多'''
+    asset: Articulation = env.scene[asset_cfg.name]
+    hipy_rad = asset.data.joint_pos[:, asset_cfg.joint_ids]  # [num_envs,4]
+    target_rad = torch.tensor(0.0, device=env.device)
+    err = hipy_rad - target_rad  # [num_envs, 4]
+    reward = torch.exp(-0.5 * err / 1 ** 2)  # [num_envs, 4]
+    return reward.mean(dim=-1)  # [num_envs]
+
+# def hind_hipy_angle(
+#     env: ManagerBasedRLEnv,
+#     asset_cfg: SceneEntityCfg,
+# ) -> torch.Tensor:
+#     '''后髋关节前摆，使倒立时重心靠后'''
+#     asset: Articulation = env.scene[asset_cfg.name]
+#     hipy_rad = asset.data.joint_pos[:, asset_cfg.joint_ids]  # [num_envs,]
+#     target_rad = torch.tensor(0.0, device=env.device)
+#     err = hipy_rad - target_rad  # [num_envs, 2]
+#     reward = torch.exp(-0.5 * err / 1 ** 2)  # [num_envs, 2]
+#     return reward.mean(dim=-1)  # [num_envs]
+
+def front_foot_torque(
+    env: ManagerBasedRLEnv,
+    asset_cfg: SceneEntityCfg,
+    scale: float = 0.1,        # 把 N⋅m 压到 0~1 区间
+) -> torch.Tensor:
+    """
+    奖励前腿 Knee 与 Hip-Y 的正力矩（倒立支撑用）。
+    返回 [num_envs] 的正值，越大越好。
+    """
+    asset: Articulation = env.scene[asset_cfg.name]
+    tau = asset.data.applied_torque[:, asset_cfg.body_ids]   # [num_envs, 4]
+    # 3. 只保留正力矩（负值 clamp 掉）
+    tau_pos = torch.clamp(tau, min=0.0)
+    tau_mean = tau_pos.mean(dim=-1)          # [num_envs]
+
+    # 5. 映射到 0~1 并放大
+    reward = scale * tau_mean
+    # 可选：用 tanh 封顶，防爆炸
+    # reward = torch.tanh(scale * tau_mean)
+    return reward
+
+
+def less_contact(env: ManagerBasedRLEnv, 
+                 sensor_cfg: SceneEntityCfg,
+                 alpha: float = 0.01,      # 缩放系数，越小→奖励对力越敏感
+                 threshold: float = 20.0):
+    contact_sensor: ContactSensor = env.scene[sensor_cfg.name]
+    all_forces = contact_sensor.data.net_forces_w
+    body_forces = all_forces[:, sensor_cfg.body_ids, :]  # [num_envs, K, 3]
+    # 3. 计算各连杆力的大小（L2 范数）再求和 → 总力
+    force_norm = torch.norm(body_forces, dim=-1)         # [num_envs, K]
+    total_force = torch.sum(force_norm, dim=-1)          # [num_envs]
+    # 4. 负指数映射：力越小奖励越接近 1
+    reward = torch.exp(-alpha * total_force)
+    # 5. （可选）低于阈值直接给 1
+    # reward = torch.where(total_force < threshold, 1.0, reward)
+    return reward
+
+
+# def front_feet_cog_alignment_reward(
+#     env: ManagerBasedRLEnv,
+#     robot_cfg: SceneEntityCfg,
+#     contact_sensor_cfg: SceneEntityCfg,
+#     max_reward: float = 10.0,
+#     distance_threshold: float = 0.1  # 0.1m内视为理想对齐
+# ) -> torch.Tensor:
+#     """
+#     奖励双前足中点与身体重心（COG）在XY平面上的靠近程度，忽略高度（Z轴）影响。
+#     仅当双前足均有效触地时生效，确保奖励与支撑行为强绑定。
+    
+#     核心逻辑：
+#     1. 计算双前足在XY平面的中点坐标
+#     2. 提取重心在XY平面的坐标
+#     3. 计算两者在XY平面的欧氏距离
+#     4. 距离越小，奖励越高；超过阈值时奖励衰减至0
+    
+#     Args:
+#         env: 强化学习环境实例
+#         robot_cfg: 机器人配置（需指定前足身体名称和重心参考点）
+#         contact_sensor_cfg: 接触传感器配置（用于判断前足是否有效触地）
+#         max_reward: 最大奖励值
+#         distance_threshold: 距离阈值，超过此值奖励为0
+        
+#     Returns:
+#         每个环境的奖励值（张量）
+#     """
+#     # 1. 获取机器人关键位置（世界坐标系）
+#     robot = env.scene[robot_cfg.asset_name]
+#     # 重心位置（通常用躯干根节点位置近似，或使用真实COG数据）
+#     cog_pos = robot.data.root_pos_w  # [num_envs, 3] (x, y, z)
+#     # 提取XY平面坐标（忽略Z轴）
+#     cog_xy = cog_pos[:, :2]  # [num_envs, 2]
+    
+#     # 2. 获取双前足位置并计算中点（XY平面）
+#     # 前足1位置（如左前足 FL_FOOT）
+#     foot1_idx = robot.body_names.index(robot_cfg.foot1)
+#     foot1_pos = robot.data.body_pos_w[:, foot1_idx, :]  # [num_envs, 3]
+#     foot1_xy = foot1_pos[:, :2]  # [num_envs, 2]
+#     # 前足2位置（如右前足 FR_FOOT）
+#     foot2_idx = robot.body_names.index(robot_cfg.foot2)
+#     foot2_pos = robot.data.body_pos_w[:, foot2_idx, :]  # [num_envs, 3]
+#     foot2_xy = foot2_pos[:, :2]  # [num_envs, 2]
+#     # 计算双前足中点（XY平面）
+#     feet_midpoint_xy = (foot1_xy + foot2_xy) / 2.0  # [num_envs, 2]
+    
+#     # 3. 计算XY平面上的欧氏距离（中点与重心）
+#     distance_xy = torch.norm(feet_midpoint_xy - cog_xy, dim=-1)  # [num_envs,]
+    
+#     # 4. 设计距离奖励（距离越小奖励越高，非线性增强区分度）
+#     # 当距离 < threshold时：奖励随距离减小而急剧增加
+#     # 当距离 ≥ threshold时：奖励为0
+#     normalized_distance = torch.clamp(distance_xy / distance_threshold, 0.0, 1.0)
+#     distance_reward = max_reward * torch.exp(-5.0 * normalized_distance)  # 5.0控制衰减速度
+    
+#     # 5. 仅当双前足均有效触地时奖励生效（过滤单足或未触地情况）
+#     contact_sensor: ContactSensor = env.scene[contact_sensor_cfg.name]
+#     # 找到双前足对应的接触体索引
+#     foot1_contact_idx = [i for i, path in enumerate(contact_sensor.prim_paths) if robot_cfg.foot1 in path]
+#     foot2_contact_idx = [i for i, path in enumerate(contact_sensor.prim_paths) if robot_cfg.foot2 in path]
+#     if not (foot1_contact_idx and foot2_contact_idx):
+#         return torch.zeros(env.num_envs, device=env.device)
+#     # 检测双前足是否有足够接触力（XY平面接触力不重要，只要垂直方向有支撑即可）
+#     foot1_force = torch.abs(contact_sensor.data.forces_w[:, foot1_contact_idx[0], 2])  # Z轴力
+#     foot2_force = torch.abs(contact_sensor.data.forces_w[:, foot2_contact_idx[0], 2])
+#     both_foot_contact = (foot1_force > 1.0) & (foot2_force > 1.0)  # 均>1N视为有效触地
+    
+#     # 6. 最终奖励 = 距离奖励 × 双足触地有效性
+#     reward = distance_reward * both_foot_contact.float()
+    
+#     return reward
